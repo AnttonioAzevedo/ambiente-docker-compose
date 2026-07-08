@@ -85,9 +85,13 @@ ambiente-docker-compose/
   `up`/`down`, só é apagado com `down -v`); **sem porta publicada** na
   base — Postgres nunca é exposto fora da rede interna do Compose
 - **nginx** — `nginx:alpine`; expõe `80:80`; monta `nginx.conf` e
-  `.htpasswd` como read-only
+  `.htpasswd` como read-only; `depends_on: api` com `condition:
+  service_healthy` — fecha a cadeia `nginx → api → db`, evitando a janela
+  de corrida em que o Nginx aceita conexões antes da API estar pronta
 - **adminer** — imagem oficial `adminer`; sem porta publicada — só
-  alcançável através do Nginx em `/admin/`
+  alcançável através do Nginx em `/admin/`; `ADMINER_DEFAULT_SERVER=db`
+  pré-preenche o host de conexão (não é credencial, só hostname — não
+  fura a política de secrets)
 
 ## Divisão base (prod-like) vs override (dev)
 
@@ -102,6 +106,14 @@ sendo um único `docker compose up`.
   `api`, troca o `command` para `nodemon src/server.js`, e publica
   `5432:5432` no `db` para permitir conectar um client SQL local
   (DBeaver, `psql`) diretamente durante o desenvolvimento.
+
+  Nota: o container roda como non-root (mesmo padrão do repo 1); o
+  bind-mount funciona sem ajuste em qualquer ambiente com umask padrão
+  (`022`, leitura liberada pra "outros"). Só quebra se os arquivos em
+  `./src` tiverem permissão restritiva (`chmod` manual) — cenário raro,
+  documentado no README como troubleshooting (`chmod -R o+r src`) em vez
+  de resolvido com config extra (`user: root` no override reabriria a
+  inconsistência non-root só na base).
 
 ## Nginx: roteamento e autenticação
 
@@ -143,15 +155,33 @@ conveniente, mas contraria a prática de nunca deixar credencial
 previsível em texto no repositório, mesmo como exemplo — decisão
 consistente com a política de secrets do portfolio inteiro.
 
+**Duas camadas de autenticação, propositais:** basic auth no Nginx barra
+quem nem tem credencial pra tentar chegar no Adminer (defesa na borda);
+o próprio Adminer, ao ser alcançado, ainda exige login com
+`POSTGRES_USER`/`POSTGRES_PASSWORD` pra conectar no banco (defesa na
+aplicação). São credenciais diferentes, checadas em pontos diferentes —
+mesmo padrão usado em ferramentas de administração sem RBAC próprio
+(pgAdmin, phpMyAdmin, Kibana sem SSO) atrás de proxy. README explica as
+duas camadas para não parecer redundância acidental.
+
 ## Variáveis de ambiente
 
 ```
 POSTGRES_USER=notes_user
 POSTGRES_PASSWORD=<gerado localmente, nunca commitado>
 POSTGRES_DB=notes
-DATABASE_URL=postgresql://notes_user:${POSTGRES_PASSWORD}@db:5432/notes
+PGHOST=db
+PGPORT=5432
 PORT=3000
 ```
+
+Sem variável composta (`DATABASE_URL`) no `.env`: o parser de env do
+Docker Compose não interpola uma var referenciando outra dentro do
+próprio arquivo `.env` (isso só acontece quando o Compose usa o `.env`
+para resolver `${VAR}` *dentro do `docker-compose.yml`*, não dentro do
+próprio `.env`). `db.js` usa o `Pool` da lib `pg`, que já reconhece
+nativamente `PGUSER`, `PGPASSWORD`, `PGDATABASE`, `PGHOST`, `PGPORT` sem
+nenhuma composição manual — elimina de vez a superfície de erro.
 
 `.env.example` documenta as chaves sem valores reais. `.env` real e
 `nginx/.htpasswd` ficam no `.gitignore` — mesmo padrão de segurança
@@ -165,6 +195,9 @@ aplicado às duas credenciais deste repo.
 - `api` só inicia de fato quando `db` está `healthy`
   (`depends_on.condition: service_healthy`) — evita o erro clássico de a
   aplicação subir antes do banco aceitar conexões
+- `nginx` só inicia de fato quando `api` está `healthy` (mesmo mecanismo)
+  — fecha a cadeia `nginx → api → db`, sem janela de corrida em que o
+  proxy aceita conexão antes da API responder
 
 ## Testes
 
@@ -172,6 +205,13 @@ Mesmo padrão do repo 1 (`node --test` + `supertest`), mas agora com um
 client Postgres real — os testes de integração rodam contra o próprio
 serviço `db` do Compose (não contra mock), usando um schema/banco de
 teste separado via `TEST_DATABASE_URL`.
+
+**Como rodar:** `docker compose exec api npm test` — reaproveita o
+container `api` já de pé, na rede interna do Compose, sem precisar de um
+serviço `test` dedicado nem depender do override de dev estar ativo
+(funciona igual com a base sozinha ou com override). Um serviço `test`
+separado só se justificaria com CI automatizado (`docker compose run
+test` como step de pipeline) — fora de escopo aqui.
 
 ## Fora de escopo
 
